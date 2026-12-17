@@ -1,0 +1,380 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Project Files
+        run: |
+          mkdir -p app/src/main/java/com/example/autoclicker app/src/main/res/layout app/src/main/res/values
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoClicker"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.autoclicker"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.autoclicker"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+
+              <application
+                  android:label="AutoClicker"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".FloatingService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_auto_clicker"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/autoclicker/MainActivity.kt
+          package com.example.autoclicker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  findViewById<Button>(R.id.btnStart).setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "请授予悬浮窗权限", Toast.LENGTH_SHORT).show()
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                          return@setOnClickListener
+                      }
+                      startForegroundService(Intent(this, FloatingService::class.java))
+                      Toast.makeText(this, "已启动，看屏幕上两个圆", Toast.LENGTH_SHORT).show()
+                  }
+
+                  findViewById<Button>(R.id.btnStop).setOnClickListener {
+                      stopService(Intent(this, FloatingService::class.java))
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/autoclicker/FloatingService.kt
+          package com.example.autoclicker
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.IBinder
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import kotlin.math.hypot
+
+          class FloatingService : Service() {
+
+              private lateinit var wm: WindowManager
+              private lateinit var triggerView: TextView
+              private lateinit var triggerParams: WindowManager.LayoutParams
+              private lateinit var targetView: TextView
+              private lateinit var targetParams: WindowManager.LayoutParams
+
+              private var running = false
+              private var worker: Thread? = null
+
+              private val sizePx: Int by lazy {
+                  TypedValue.applyDimension(
+                      TypedValue.COMPLEX_UNIT_DIP, 56f, resources.displayMetrics
+                  ).toInt()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+                  startForeground(1, buildNotification())
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  setupTrigger()
+                  setupTarget()
+              }
+
+              private fun setupTrigger() {
+                  triggerView = TextView(this).apply {
+                      text = "开"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setCircleColor("#4CAF50")
+                  }
+                  triggerParams = overlayParams(40, 200)
+                  attachDrag(triggerView, triggerParams) { toggleRunning() }
+                  wm.addView(triggerView, triggerParams)
+              }
+
+              private fun setupTarget() {
+                  targetView = TextView(this).apply {
+                      text = "点"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setCircleColor("#80F44336")
+                  }
+                  targetParams = overlayParams(200, 800)
+                  attachDrag(targetView, targetParams) { }
+                  wm.addView(targetView, targetParams)
+              }
+
+              private fun overlayParams(x: Int, y: Int) = WindowManager.LayoutParams(
+                  sizePx, sizePx,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                  PixelFormat.TRANSLUCENT
+              ).apply {
+                  gravity = Gravity.TOP or Gravity.START
+                  this.x = x
+                  this.y = y
+              }
+
+              private fun TextView.setCircleColor(color: String) {
+                  background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.parseColor(color))
+                  }
+              }
+
+              private fun attachDrag(view: View, params: WindowManager.LayoutParams, onClick: () -> Unit) {
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  var downTime = 0L
+
+                  view.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX
+                              downY = e.rawY
+                              startX = params.x
+                              startY = params.y
+                              downTime = System.currentTimeMillis()
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = (startX + (e.rawX - downX)).toInt()
+                              params.y = (startY + (e.rawY - downY)).toInt()
+                              wm.updateViewLayout(view, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val dist = hypot(e.rawX - downX, e.rawY - downY)
+                              val elapsed = System.currentTimeMillis() - downTime
+                              if (dist < 10 && elapsed < 250) onClick()
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+              }
+
+              private fun toggleRunning() {
+                  if (running) {
+                      running = false
+                      worker?.interrupt()
+                      worker = null
+                      triggerView.text = "开"
+                      triggerView.setCircleColor("#4CAF50")
+                  } else {
+                      val loc = IntArray(2)
+                      targetView.getLocationOnScreen(loc)
+                      val clickX = loc[0] + targetView.width / 2
+                      val clickY = loc[1] + targetView.height / 2
+
+                      running = true
+                      triggerView.text = "停"
+                      triggerView.setCircleColor("#F44336")
+                      worker = Thread {
+                          while (running) {
+                              execTap(clickX, clickY)
+                              try {
+                                  Thread.sleep(150)
+                              } catch (_: InterruptedException) {
+                              }
+                          }
+                      }.also { it.start() }
+                  }
+              }
+
+              private fun execTap(x: Int, y: Int) {
+                  try {
+                      Runtime.getRuntime()
+                          .exec(arrayOf("su", "-c", "input tap $x $y"))
+                          .waitFor()
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun createChannel() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (nm.getNotificationChannel("fc") == null) {
+                      nm.createNotificationChannel(
+                          NotificationChannel("fc", "悬浮窗", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+              }
+
+              private fun buildNotification(): Notification =
+                  Notification.Builder(this, "fc")
+                      .setContentTitle("连点器")
+                      .setContentText("悬浮窗运行中")
+                      .setSmallIcon(android.R.drawable.ic_menu_myplaces)
+                      .build()
+
+              override fun onDestroy() {
+                  running = false
+                  worker?.interrupt()
+                  worker = null
+                  if (::triggerView.isInitialized) wm.removeView(triggerView)
+                  if (::targetView.isInitialized) wm.removeView(targetView)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="24dp"
+              android:gravity="center">
+
+              <Button
+                  android:id="@+id/btnStart"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="启动悬浮窗"/>
+
+              <Button
+                  android:id="@+id/btnStop"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:text="停止服务"/>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">AutoClicker</string>
+          </resources>
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
